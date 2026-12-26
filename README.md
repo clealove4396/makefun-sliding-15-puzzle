@@ -24,12 +24,19 @@ it never stops the search early or guesses.
   blank-dependent extra in {0, 2, 4}. The base tables are LZMA-compressed, the
   extra tables zlib-compressed, both base64-encoded one per line in
   `tables.txt`, so the whole repository stays under 1 MiB.
-- **A\* search.** Nodes are bucketed by f = g + h and expanded lowest-h first
-  within a bucket. Boards, tile positions and the three group keys are packed
-  into integers (one nibble per cell) and children are produced by xor
-  updates. Group values are memoized by key and shared across boards in the
-  same file, and a state can be reopened if a smaller g is found, so the
-  result stays exact even where the bound is not consistent.
+- **Reflected partition.** The same tables also bound the board reflected
+  across the main diagonal (cells and tile labels transposed; the goal is
+  invariant), which is a second, different tile partition at no extra
+  storage. The bound is the maximum of the two partition sums.
+- **A\* search.** Nodes sit in flat buckets indexed by (f, h) and expand
+  lowest-h first within an f. Boards and group keys are packed into
+  integers (one nibble per cell) and children are produced by xor updates
+  from precomputed move tables. When a tile slides, only its own group's
+  table value can change (in the other groups the move is a reversible
+  zero-cost blank move), so each child's bound updates with one table
+  lookup per partition. Group values are memoized by key and shared across
+  boards in the same file, and a state can be reopened if a smaller g is
+  found, so the result stays exact.
 
 ## Running
 
