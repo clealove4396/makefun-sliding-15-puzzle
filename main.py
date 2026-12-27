@@ -1,45 +1,16 @@
 """Sliding 15-puzzle: exact minimum number of single-tile slides, per board.
 
-Method: Bucket A* search guided by disjoint additive 6-6-3 pattern databases
-(Korf 2002 partition LK3), maximized over two partitions via main-diagonal
-reflection.
+Method: Parity-compressed Bucket A* guided by 4 disjoint additive 6-6-3
+partitions built from only TWO 6-tile PDBs plus two tiny 3-tile PDBs:
+  P1 = G0 + G1 + G2A
+  P2 = T(G0) + T(G1) + T(G2A)
+  P3 = MH(G0) + G1 + G2B
+  P4 = T(MH(G0)) + T(G1) + T(G2B)
 
-  Group 0: (1, 5, 6, 9, 10, 13)
-  Group 1: (7, 8, 11, 12, 14, 15)  -- locks the goal blank at cell 15
-  Group 2: (2, 3, 4)
-
-Each group's pattern database is computed offline by exact 0-1 BFS seeded
-strictly from the true goal configuration with the blank at cell 15 (moving a
-non-group tile costs 0; moving a group tile costs 1). For each placement of
-the group's tiles, the stored value is the minimum abstract cost over all
-blank positions (base-only PDB). Because every real move slides exactly one
-tile belonging to exactly one group, the sum of the three group values is a
-strictly admissible lower bound.
-
-The same three tables also bound the board reflected across the main diagonal
-(cells and tile labels transposed; the goal board with blank at cell 15 is
-invariant under this reflection). The heuristic h = max(sum1, sum2) is the
-maximum of two admissible bounds and is therefore strictly admissible. A*
-with best_g tracking (allowing node reopenings) proves the exact optimum
-returned; no early termination or approximate bounds are used.
-
-Table encoding: for every placement, (base - manhattan) is a non-negative even
-integer, so half-deltas d = (base - manhattan) // 2 fit in 4 bits (max 6).
-Packed 4-bit half-deltas for groups 0, 1, and 2 are compressed together with
-raw LZMA2 (lc=4, lp=0, pb=1, dict=8 MiB) and base64-encoded in tables.txt.
-Base values are reconstructed lazily on memo misses and shared across all
-boards in a file. Group 2 has only P(16, 3) = 3360 placements and is expanded
-into a 4096-entry lookup list at load time.
-
-Search details: boards and group keys are nibble-packed ints updated by xor.
-When a tile slides, only the group containing it changes in each partition,
-so h updates with one lookup per partition. Nodes are stored in flat buckets
-indexed by (f << 6) | h, popping smallest h first within each f layer.
-
-Input: the single *.in file in MAKEFUN_INPUT_DIR (default /input) holds
-1..14 boards back to back (4 lines of 4 space-separated ints; 0 = blank).
-Output: one decimal integer per board written to the matching *.out file in
-MAKEFUN_OUTPUT_DIR (default /output), using LF newlines.
+G0 occupies only rows 0..1, so blank=15 (3,3) and MH(15)=12 (3,0) are 0-cost
+connected along row 3 at the goal; G0's PDB (seeded at blank=15) is strictly
+admissible under horizontal reflection MH. A* with best_g tracking proves the
+exact minimum distance.
 """
 
 import base64
@@ -47,273 +18,260 @@ import lzma
 import os
 import sys
 
-GROUPS = (
-    (1, 5, 6, 9, 10, 13),
-    (7, 8, 11, 12, 14, 15),
-    (2, 3, 4),
-)
-
-GROUP_OF = [0] * 16
-for _gi, _g in enumerate(GROUPS):
-    for _t in _g:
-        GROUP_OF[_t] = _gi
-
-# Diagonal reflection: cell (r, c) <-> (c, r); tile relabelled to match goal.
+G0 = (4, 8, 3, 7, 2, 6)
+G1 = (13, 14, 15, 10, 11, 12)
+G2A = (1, 5, 9)
+G2B = (4, 8, 9)
 TCELL = tuple((c % 4) * 4 + c // 4 for c in range(16))
 TTILE = (0,) + tuple(TCELL[t - 1] + 1 for t in range(1, 16))
+MH_CELL = tuple((c // 4) * 4 + (3 - c % 4) for c in range(16))
+MIR = MH_CELL
+MIR_D = tuple(MIR[TCELL[c]] for c in range(16))
+G0_M = (1, 5, 2, 6, 3, 7)
+G0_D = tuple(TTILE[t] for t in G0)
+G0_MD = tuple(TTILE[t] for t in G0_M)
+G1_D = tuple(TTILE[t] for t in G1)
+G2A_D = tuple(TTILE[t] for t in G2A)
+G2B_D = tuple(TTILE[t] for t in G2B)
+IDENT = tuple(range(16))
+
+BLOCKS = (
+    (0, IDENT, G0),
+    (0, TCELL, G0_D),
+    (0, MIR, G0_M),
+    (0, MIR_D, G0_MD),
+    (1, IDENT, G1),
+    (1, TCELL, G1_D),
+    (2, IDENT, G2A),
+    (2, TCELL, G2A_D),
+    (3, IDENT, G2B),
+    (3, TCELL, G2B_D),
+)
+_KOFF = tuple([24 * i for i in range(6)] + [144 + 12 * i for i in range(4)])
+_TI = [[] for _ in range(16)]
+for _bi, (_kd, _cm, _ord) in enumerate(BLOCKS):
+    for _si, _t in enumerate(_ord):
+        _TI[_t].append((_bi, _si))
+
+# Precomputed per-tile bit-shift in packed 60-bit vals word (pa) for P1..P4:
+#   b0:0, b1:6, b2:12, b3:18, b4:24, b5:30, b6:36, b7:42, b8:48, b9:54
+# In P3, shift 24 means tile belongs to shared G1 (b4), reusing nv1.
+# In P4, shift 30 means tile belongs to shared T(G1) (b5), reusing nv2.
+_VOFF = (0, 6, 12, 18, 24, 30, 36, 42, 48, 54)
+_S1 = [0] * 16
+_S2 = [0] * 16
+_S3 = [0] * 16
+_S4 = [0] * 16
+for _t in range(1, 16):
+    for _bi, _si in _TI[_t]:
+        if _bi in (0, 4, 6): _S1[_t] = _VOFF[_bi]
+        if _bi in (1, 5, 7): _S2[_t] = _VOFF[_bi]
+        if _bi in (2, 4, 8): _S3[_t] = _VOFF[_bi]
+        if _bi in (3, 5, 9): _S4[_t] = _VOFF[_bi]
+S1 = tuple(_S1)
+S2 = tuple(_S2)
+S3 = tuple(_S3)
+S4 = tuple(_S4)
 
 NEIGH = []
 for _c in range(16):
     _r, _col = divmod(_c, 4)
     _ns = []
-    if _r > 0:
-        _ns.append(_c - 4)
-    if _r < 3:
-        _ns.append(_c + 4)
-    if _col > 0:
-        _ns.append(_c - 1)
-    if _col < 3:
-        _ns.append(_c + 1)
+    if _r > 0: _ns.append(_c - 4)
+    if _r < 3: _ns.append(_c + 4)
+    if _col > 0: _ns.append(_c - 1)
+    if _col < 3: _ns.append(_c + 1)
     NEIGH.append(tuple(_ns))
 NEIGH = tuple(NEIGH)
-
 LT = tuple((1 << p) - 1 for p in range(16))
 BIT = tuple(1 << p for p in range(16))
-
-# Rank-prefix table for 3 distinct cells packed in 12 bits (c0 | c1<<4 | c2<<8).
 PREFIX = [0] * 4096
 PMASK = [0] * 4096
 for _a in range(16):
     for _b in range(16):
-        if _b == _a:
-            continue
+        if _b == _a: continue
         _bb = _b - (_a < _b)
         for _c in range(16):
-            if _c == _a or _c == _b:
-                continue
+            if _c == _a or _c == _b: continue
             _cc = _c - (_a < _c) - (_b < _c)
             _i = _a | (_b << 4) | (_c << 8)
             PREFIX[_i] = (_a * 15 + _bb) * 14 + _cc
             PMASK[_i] = BIT[_a] | BIT[_b] | BIT[_c]
 PREFIX = tuple(PREFIX)
 PMASK = tuple(PMASK)
+P1716 = tuple(p * 1716 for p in PREFIX)
+M132 = tuple(i * 132 for i in range(16))
+M11 = tuple(i * 11 for i in range(16))
 
 
 def _make_md12(tiles3):
-    goals = [t - 1 for t in tiles3]
-    md = [
-        tuple(abs(c // 4 - g // 4) + abs(c % 4 - g % 4) for c in range(16))
-        for g in goals
-    ]
-    out = [0] * 4096
-    m0, m1, m2 = md
-    for a in range(16):
-        ma = m0[a]
-        for b in range(16):
-            mab = ma + m1[b]
-            for c in range(16):
-                out[a | (b << 4) | (c << 8)] = mab + m2[c]
-    return tuple(out)
+    m0, m1, m2 = (
+        [abs(c // 4 - (t - 1) // 4) + abs(c % 4 - (t - 1) % 4) for c in range(16)]
+        for t in tiles3
+    )
+    return tuple(m0[a] + m1[b] + m2[c] for c in range(16) for b in range(16) for a in range(16))
 
 
-MD0_LO = _make_md12(GROUPS[0][:3])
-MD0_HI = _make_md12(GROUPS[0][3:])
-MD1_LO = _make_md12(GROUPS[1][:3])
-MD1_HI = _make_md12(GROUPS[1][3:])
-MD2_ALL = _make_md12(GROUPS[2])
-
+MD0_LO = _make_md12(G0[:3])
+MD0_HI = _make_md12(G0[3:])
+MD1_LO = _make_md12(G1[:3])
+MD1_HI = _make_md12(G1[3:])
+MD2A = _make_md12(G2A)
+MD2B = _make_md12(G2B)
 LO_NIB2 = tuple((b & 15) << 1 for b in range(256))
 HI_NIB2 = tuple((b >> 4) << 1 for b in range(256))
 
-# Bit offsets inside a 60-bit packed partition key word:
-#   group 0: bits 0..23   (6 nibbles)
-#   group 1: bits 24..47  (6 nibbles)
-#   group 2: bits 48..59  (3 nibbles)
-G_KOFF = (0, 24, 48)
-KEYOFF = [0] * 16
-for _gi, _g in enumerate(GROUPS):
-    for _si, _t in enumerate(_g):
-        KEYOFF[_t] = G_KOFF[_gi] + 4 * _si
-
-# Precomputed moves per (blank, prev_blank); the immediate reverse move is excluded.
-# Packed node word layout (6-bit fields for group values & sums, 4-bit prev blank):
-#   v0: 0..5, v1: 6..11, v2: 12..17
-#   rv0: 18..23, rv1: 24..29, rv2: 30..35
-#   h1: 36..41, h2: 42..47, prev: 48..51
 MOVES = []
 for _blank in range(16):
     _ms = []
     for _cell in NEIGH[_blank]:
-        _d = _blank ^ _cell
-        _d2 = TCELL[_blank] ^ TCELL[_cell]
         _bdm = tuple((t << (4 * _blank)) | (t << (4 * _cell)) for t in range(16))
-        _km = tuple(_d << KEYOFF[t] for t in range(16))
-        _km2 = tuple(_d2 << KEYOFF[TTILE[t]] for t in range(16))
-        _vs = tuple(6 * GROUP_OF[t] for t in range(16))
-        _vs2 = tuple(18 + 6 * GROUP_OF[TTILE[t]] for t in range(16))
-        _g1 = tuple(GROUP_OF[t] for t in range(16))
-        _g2 = tuple(GROUP_OF[TTILE[t]] for t in range(16))
-        _ms.append((_cell, 4 * _cell, _bdm, _km, _km2, _vs, _vs2, _g1, _g2))
+        _km = [0] * 16
+        for _t in range(1, 16):
+            _m = 0
+            for _bi, _si in _TI[_t]:
+                _cm = BLOCKS[_bi][1]
+                _m |= (_cm[_blank] ^ _cm[_cell]) << (_KOFF[_bi] + 4 * _si)
+            _km[_t] = _m
+        _ms.append((_cell, 4 * _cell, _bdm, tuple(_km)))
     MOVES.append(tuple(tuple(m for m in _ms if m[0] != _prev) for _prev in range(16)))
 MOVES = tuple(MOVES)
 
-D6_LEN = 2882880  # P(16, 6) // 2
-D3_LEN = 1680     # P(16, 3) // 2
+D6 = 2882880
+D3 = 1680
 LZMA_FILTERS = [{"id": lzma.FILTER_LZMA2, "lc": 4, "lp": 0, "pb": 1, "dict_size": 1 << 23}]
+
+
+def _exp3(d, md):
+    t = [0] * 4096
+    for a in range(16):
+        for b in range(16):
+            if b == a: continue
+            for c in range(16):
+                if c == a or c == b: continue
+                i = a | (b << 4) | (c << 8)
+                r = PREFIX[i]
+                byte = d[r >> 1]
+                t[i] = md[i] + (HI_NIB2[byte] if (r & 1) else LO_NIB2[byte])
+    return t
 
 
 def load_tables():
     here = os.path.dirname(os.path.abspath(__file__))
     with open(os.path.join(here, "tables.txt"), "rb") as fh:
-        raw = lzma.decompress(
-            base64.b64decode(fh.read().strip()),
-            format=lzma.FORMAT_RAW,
-            filters=LZMA_FILTERS,
-        )
-    d0 = raw[:D6_LEN]
-    d1 = raw[D6_LEN:2 * D6_LEN]
-    d2 = raw[2 * D6_LEN:2 * D6_LEN + D3_LEN]
-    t2 = [0] * 4096
-    md2 = MD2_ALL
-    for a in range(16):
-        for b in range(16):
-            if b == a:
-                continue
-            for c in range(16):
-                if c == a or c == b:
-                    continue
-                i = a | (b << 4) | (c << 8)
-                r = PREFIX[i]
-                byte = d2[r >> 1]
-                t2[i] = md2[i] + (HI_NIB2[byte] if (r & 1) else LO_NIB2[byte])
-    return d0, d1, t2
+        raw = lzma.decompress(base64.b64decode(fh.read().strip()), format=lzma.FORMAT_RAW, filters=LZMA_FILTERS)
+    d0 = raw[:D6]
+    d1 = raw[D6:2 * D6]
+    ta = _exp3(raw[2 * D6:2 * D6 + D3], MD2A)
+    tb = _exp3(raw[2 * D6 + D3:2 * D6 + 2 * D3], MD2B)
+    return d0, d1, ta, tb
 
 
 class Solver:
-    """Bucket A* with LK3 6-6-3 additive PDB and diagonal reflection."""
-
-    def __init__(self, d0, d1, t2):
+    def __init__(self, d0, d1, ta, tb):
         self.d0 = d0
         self.d1 = d1
-        self.t2 = t2
-        self.memo0 = {}
-        self.memo1 = {}
+        self.ta = ta
+        self.tb = tb
+        self.memo0 = bytearray(1 << 24)
+        self.memo1 = bytearray(1 << 24)
 
-    def _lookup(self, gi, key):
-        memo = self.memo0 if gi == 0 else self.memo1
-        v = memo.get(key)
-        if v is None:
-            lo = key & 0xFFF
-            hi = key >> 12
-            mask = PMASK[lo]
-            p3 = hi & 15
-            p4 = (hi >> 4) & 15
-            p5 = hi >> 8
-            b3 = p3 - (mask & LT[p3]).bit_count()
-            mask |= BIT[p3]
-            b4 = p4 - (mask & LT[p4]).bit_count()
-            mask |= BIT[p4]
-            b5 = p5 - (mask & LT[p5]).bit_count()
-            r = ((PREFIX[lo] * 13 + b3) * 12 + b4) * 11 + b5
-            if gi == 0:
-                byte = self.d0[r >> 1]
-                v = MD0_LO[lo] + MD0_HI[hi] + (HI_NIB2[byte] if (r & 1) else LO_NIB2[byte])
-            else:
-                byte = self.d1[r >> 1]
-                v = MD1_LO[lo] + MD1_HI[hi] + (HI_NIB2[byte] if (r & 1) else LO_NIB2[byte])
-            memo[key] = v
+    def _lk(self, kd, k):
+        if kd == 2: return self.ta[k]
+        if kd == 3: return self.tb[k]
+        memo = self.memo0 if kd == 0 else self.memo1
+        v = memo[k]
+        if v:
+            return v - 1
+        lo = k & 0xFFF
+        hi = k >> 12
+        mask = PMASK[lo]
+        p3 = hi & 15
+        p4 = (hi >> 4) & 15
+        p5 = hi >> 8
+        b3 = p3 - (mask & LT[p3]).bit_count()
+        mask |= BIT[p3]
+        b4 = p4 - (mask & LT[p4]).bit_count()
+        mask |= BIT[p4]
+        r = P1716[lo] + M132[b3] + M11[b4] + p5 - (mask & LT[p5]).bit_count()
+        if kd == 0:
+            byte = self.d0[r >> 1]
+            v = MD0_LO[lo] + MD0_HI[hi] + (HI_NIB2[byte] if (r & 1) else LO_NIB2[byte])
+        else:
+            byte = self.d1[r >> 1]
+            v = MD1_LO[lo] + MD1_HI[hi] + (HI_NIB2[byte] if (r & 1) else LO_NIB2[byte])
+        memo[k] = v + 1
         return v
 
-    def _initial(self, pos):
-        k0 = k1 = k2 = 0
-        for si, t in enumerate(GROUPS[0]):
-            k0 |= pos[t] << (4 * si)
-        for si, t in enumerate(GROUPS[1]):
-            k1 |= pos[t] << (4 * si)
-        for si, t in enumerate(GROUPS[2]):
-            k2 |= pos[t] << (4 * si)
-        v0 = self._lookup(0, k0)
-        v1 = self._lookup(1, k1)
-        v2 = self.t2[k2]
-        return k0 | (k1 << 24) | (k2 << 48), (v0, v1, v2)
-
     def answer(self, board):
-        """Return exact minimum single-tile slides to solve board (0 = blank)."""
         bd = 0
         pos = [0] * 16
         blank = 0
-        for cell, tile in enumerate(board):
-            bd |= tile << (4 * cell)
-            pos[tile] = cell
-            if tile == 0:
-                blank = cell
-        keys, vals = self._initial(pos)
-        rpos = [0] * 16
-        for tile in range(16):
-            rpos[TTILE[tile]] = TCELL[pos[tile]]
-        rkeys, rvals = self._initial(rpos)
-        h1 = vals[0] + vals[1] + vals[2]
-        h2 = rvals[0] + rvals[1] + rvals[2]
-        h = h1 if h1 > h2 else h2
-        if h == 0:
-            return 0
-        packed = (
-            vals[0] | (vals[1] << 6) | (vals[2] << 12)
-            | (rvals[0] << 18) | (rvals[1] << 24) | (rvals[2] << 30)
-            | (h1 << 36) | (h2 << 42) | (blank << 48)
-        )
-        buckets = [[] for _ in range(4608)]
-        cursor = (h << 6) | h
-        buckets[cursor].append((bd, keys, rkeys, blank, packed))
+        for c, t in enumerate(board):
+            bd |= t << (4 * c)
+            pos[t] = c
+            if t == 0: blank = c
+        keys = 0
+        vals = [0] * 10
+        for bi, (kd, cm, ord_) in enumerate(BLOCKS):
+            k = 0
+            for si, t in enumerate(ord_):
+                k |= cm[pos[t]] << (4 * si)
+            keys |= k << _KOFF[bi]
+            vals[bi] = self._lk(kd, k)
+        h1 = vals[0] + vals[4] + vals[6]
+        h2 = vals[1] + vals[5] + vals[7]
+        h3 = vals[2] + vals[4] + vals[8]
+        h4 = vals[3] + vals[5] + vals[9]
+        h0 = max(h1, h2, h3, h4)
+        if h0 == 0: return 0
+        pa = 0
+        for bi in range(10):
+            pa |= vals[bi] << _VOFF[bi]
+        ph = h1 | (h2 << 6) | (h3 << 12) | (h4 << 18)
+        h0p = h0 & 1
+        buckets = [[] for _ in range(2304)]
+        cursor = ((h0 >> 1) << 6) | h0
+        buckets[cursor].append((bd, keys, blank, blank, pa, ph))
         best_g = {bd: 0}
         bg_get = best_g.get
-        memo0 = self.memo0
-        memo1 = self.memo1
-        m0_get = memo0.get
-        m1_get = memo1.get
+        m0 = self.memo0
+        m1 = self.memo1
+
         d0 = self.d0
         d1 = self.d1
-        t2 = self.t2
+        ta = self.ta
+        tb = self.tb
+        S1_ = S1; S2_ = S2; S3_ = S3; S4_ = S4
         MOVES_ = MOVES
-        PREFIX_ = PREFIX
-        PMASK_ = PMASK
-        LT_ = LT
-        BIT_ = BIT
-        MD0_LO_ = MD0_LO
-        MD0_HI_ = MD0_HI
-        MD1_LO_ = MD1_LO
-        MD1_HI_ = MD1_HI
-        LO_ = LO_NIB2
-        HI_ = HI_NIB2
+        P1716_ = P1716; M132_ = M132; M11_ = M11; PMASK_ = PMASK; LT_ = LT; BIT_ = BIT
+        MD0_LO_ = MD0_LO; MD0_HI_ = MD0_HI; MD1_LO_ = MD1_LO; MD1_HI_ = MD1_HI
+        LO_ = LO_NIB2; HI_ = HI_NIB2
         while True:
-            while cursor < len(buckets) and not buckets[cursor]:
-                cursor += 1
-            if cursor >= len(buckets):
-                return -1
-            bd, keys, rkeys, blank, packed = buckets[cursor].pop()
+            while not buckets[cursor]: cursor += 1
+            bd, keys, blank, prev, pa, ph = buckets[cursor].pop()
             hh = cursor & 63
-            g = (cursor >> 6) - hh
-            if bg_get(bd, -1) < g:
-                continue
-            if hh == 0:
-                return g
+            g = (((cursor >> 6) << 1) | h0p) - hh
+            if bg_get(bd, -1) < g: continue
+            if hh == 0: return g
             ng = g + 1
-            h1 = (packed >> 36) & 63
-            h2 = (packed >> 42) & 63
-            prev = (packed >> 48) & 15
-            for cell, shift, bdm, km, km2, vs, vs2, g1_t, g2_t in MOVES_[blank][prev]:
+            h1 = ph & 63
+            h2 = (ph >> 6) & 63
+            h3 = (ph >> 12) & 63
+            h4 = ph >> 18
+            for cell, shift, bdm, km in MOVES_[blank][prev]:
                 tile = (bd >> shift) & 15
                 nb = bd ^ bdm[tile]
-                if bg_get(nb, 99) <= ng:
-                    continue
+                if bg_get(nb, 99) <= ng: continue
                 nkeys = keys ^ km[tile]
-                nrkeys = rkeys ^ km2[tile]
-
-                gi = g1_t[tile]
-                if gi == 0:
+                # P1: b0 (0), shared b4 (24), b6 (36)
+                s1 = S1_[tile]
+                if s1 == 0:
                     qk = nkeys & 0xFFFFFF
-                    nv = m0_get(qk)
-                    if nv is None:
+                    nv1 = m0[qk]
+                    if nv1:
+                        nv1 -= 1
+                    else:
                         lo = qk & 0xFFF
                         hi = qk >> 12
                         mask = PMASK_[lo]
@@ -324,15 +282,16 @@ class Solver:
                         mask |= BIT_[p3]
                         b4 = p4 - (mask & LT_[p4]).bit_count()
                         mask |= BIT_[p4]
-                        b5 = p5 - (mask & LT_[p5]).bit_count()
-                        r = ((PREFIX_[lo] * 13 + b3) * 12 + b4) * 11 + b5
+                        r = P1716_[lo] + M132_[b3] + M11_[b4] + p5 - (mask & LT_[p5]).bit_count()
                         byte = d0[r >> 1]
-                        nv = MD0_LO_[lo] + MD0_HI_[hi] + (HI_[byte] if (r & 1) else LO_[byte])
-                        memo0[qk] = nv
-                elif gi == 1:
-                    qk = (nkeys >> 24) & 0xFFFFFF
-                    nv = m1_get(qk)
-                    if nv is None:
+                        nv1 = MD0_LO_[lo] + MD0_HI_[hi] + (HI_[byte] if (r & 1) else LO_[byte])
+                        m0[qk] = nv1 + 1
+                elif s1 == 24:
+                    qk = (nkeys >> 96) & 0xFFFFFF
+                    nv1 = m1[qk]
+                    if nv1:
+                        nv1 -= 1
+                    else:
                         lo = qk & 0xFFF
                         hi = qk >> 12
                         mask = PMASK_[lo]
@@ -343,22 +302,24 @@ class Solver:
                         mask |= BIT_[p3]
                         b4 = p4 - (mask & LT_[p4]).bit_count()
                         mask |= BIT_[p4]
-                        b5 = p5 - (mask & LT_[p5]).bit_count()
-                        r = ((PREFIX_[lo] * 13 + b3) * 12 + b4) * 11 + b5
+                        r = P1716_[lo] + M132_[b3] + M11_[b4] + p5 - (mask & LT_[p5]).bit_count()
                         byte = d1[r >> 1]
-                        nv = MD1_LO_[lo] + MD1_HI_[hi] + (HI_[byte] if (r & 1) else LO_[byte])
-                        memo1[qk] = nv
+                        nv1 = MD1_LO_[lo] + MD1_HI_[hi] + (HI_[byte] if (r & 1) else LO_[byte])
+                        m1[qk] = nv1 + 1
                 else:
-                    nv = t2[nkeys >> 48]
-                s = vs[tile]
-                ov = (packed >> s) & 63
-                nh1 = h1 - ov + nv
+                    nv1 = ta[(nkeys >> 144) & 0xFFF]
+                ov1 = (pa >> s1) & 63
+                nh1 = h1 - ov1 + nv1
+                xp = (ov1 ^ nv1) << s1
 
-                gi2 = g2_t[tile]
-                if gi2 == 0:
-                    qk = nrkeys & 0xFFFFFF
-                    nv2 = m0_get(qk)
-                    if nv2 is None:
+                # P2: b1 (6), shared b5 (30), b7 (42)
+                s2 = S2_[tile]
+                if s2 == 6:
+                    qk = (nkeys >> 24) & 0xFFFFFF
+                    nv2 = m0[qk]
+                    if nv2:
+                        nv2 -= 1
+                    else:
                         lo = qk & 0xFFF
                         hi = qk >> 12
                         mask = PMASK_[lo]
@@ -369,15 +330,16 @@ class Solver:
                         mask |= BIT_[p3]
                         b4 = p4 - (mask & LT_[p4]).bit_count()
                         mask |= BIT_[p4]
-                        b5 = p5 - (mask & LT_[p5]).bit_count()
-                        r = ((PREFIX_[lo] * 13 + b3) * 12 + b4) * 11 + b5
+                        r = P1716_[lo] + M132_[b3] + M11_[b4] + p5 - (mask & LT_[p5]).bit_count()
                         byte = d0[r >> 1]
                         nv2 = MD0_LO_[lo] + MD0_HI_[hi] + (HI_[byte] if (r & 1) else LO_[byte])
-                        memo0[qk] = nv2
-                elif gi2 == 1:
-                    qk = (nrkeys >> 24) & 0xFFFFFF
-                    nv2 = m1_get(qk)
-                    if nv2 is None:
+                        m0[qk] = nv2 + 1
+                elif s2 == 30:
+                    qk = (nkeys >> 120) & 0xFFFFFF
+                    nv2 = m1[qk]
+                    if nv2:
+                        nv2 -= 1
+                    else:
                         lo = qk & 0xFFF
                         hi = qk >> 12
                         mask = PMASK_[lo]
@@ -388,55 +350,107 @@ class Solver:
                         mask |= BIT_[p3]
                         b4 = p4 - (mask & LT_[p4]).bit_count()
                         mask |= BIT_[p4]
-                        b5 = p5 - (mask & LT_[p5]).bit_count()
-                        r = ((PREFIX_[lo] * 13 + b3) * 12 + b4) * 11 + b5
+                        r = P1716_[lo] + M132_[b3] + M11_[b4] + p5 - (mask & LT_[p5]).bit_count()
                         byte = d1[r >> 1]
                         nv2 = MD1_LO_[lo] + MD1_HI_[hi] + (HI_[byte] if (r & 1) else LO_[byte])
-                        memo1[qk] = nv2
+                        m1[qk] = nv2 + 1
                 else:
-                    nv2 = t2[nrkeys >> 48]
-                s2 = vs2[tile]
-                ov2 = (packed >> s2) & 63
+                    nv2 = ta[(nkeys >> 156) & 0xFFF]
+                ov2 = (pa >> s2) & 63
                 nh2 = h2 - ov2 + nv2
+                xp ^= (ov2 ^ nv2) << s2
+
+                # P3: b2 (12), shared b4 (24 -> reuse nv1), b8 (48)
+                s3 = S3_[tile]
+                if s3 == 24:
+                    nh3 = h3 - ov1 + nv1
+                else:
+                    if s3 == 12:
+                        qk = (nkeys >> 48) & 0xFFFFFF
+                        nv3 = m0[qk]
+                        if nv3:
+                            nv3 -= 1
+                        else:
+                            lo = qk & 0xFFF
+                            hi = qk >> 12
+                            mask = PMASK_[lo]
+                            p3 = hi & 15
+                            p4 = (hi >> 4) & 15
+                            p5 = hi >> 8
+                            b3 = p3 - (mask & LT_[p3]).bit_count()
+                            mask |= BIT_[p3]
+                            b4 = p4 - (mask & LT_[p4]).bit_count()
+                            mask |= BIT_[p4]
+                            r = P1716_[lo] + M132_[b3] + M11_[b4] + p5 - (mask & LT_[p5]).bit_count()
+                            byte = d0[r >> 1]
+                            nv3 = MD0_LO_[lo] + MD0_HI_[hi] + (HI_[byte] if (r & 1) else LO_[byte])
+                            m0[qk] = nv3 + 1
+                    else:
+                        nv3 = tb[(nkeys >> 168) & 0xFFF]
+                    ov3 = (pa >> s3) & 63
+                    nh3 = h3 - ov3 + nv3
+                    xp ^= (ov3 ^ nv3) << s3
+
+                # P4: b3 (18), shared b5 (30 -> reuse nv2), b9 (54)
+                s4 = S4_[tile]
+                if s4 == 30:
+                    nh4 = h4 - ov2 + nv2
+                else:
+                    if s4 == 18:
+                        qk = (nkeys >> 72) & 0xFFFFFF
+                        nv4 = m0[qk]
+                        if nv4:
+                            nv4 -= 1
+                        else:
+                            lo = qk & 0xFFF
+                            hi = qk >> 12
+                            mask = PMASK_[lo]
+                            p3 = hi & 15
+                            p4 = (hi >> 4) & 15
+                            p5 = hi >> 8
+                            b3 = p3 - (mask & LT_[p3]).bit_count()
+                            mask |= BIT_[p3]
+                            b4 = p4 - (mask & LT_[p4]).bit_count()
+                            mask |= BIT_[p4]
+                            r = P1716_[lo] + M132_[b3] + M11_[b4] + p5 - (mask & LT_[p5]).bit_count()
+                            byte = d0[r >> 1]
+                            nv4 = MD0_LO_[lo] + MD0_HI_[hi] + (HI_[byte] if (r & 1) else LO_[byte])
+                            m0[qk] = nv4 + 1
+                    else:
+                        nv4 = tb[nkeys >> 180]
+                    ov4 = (pa >> s4) & 63
+                    nh4 = h4 - ov4 + nv4
+                    xp ^= (ov4 ^ nv4) << s4
 
                 nh = nh1 if nh1 > nh2 else nh2
-                npacked = (
-                    packed ^ ((ov ^ nv) << s) ^ ((ov2 ^ nv2) << s2)
-                    ^ ((h1 ^ nh1) << 36) ^ ((h2 ^ nh2) << 42)
-                    ^ ((prev ^ blank) << 48)
-                )
+                if nh3 > nh: nh = nh3
+                if nh4 > nh: nh = nh4
+                npa = pa ^ xp
+                nph = nh1 | (nh2 << 6) | (nh3 << 12) | (nh4 << 18)
                 best_g[nb] = ng
-                idx = ((ng + nh) << 6) | nh
+                idx = (((ng + nh) >> 1) << 6) | nh
                 if idx >= len(buckets):
-                    buckets.extend([] for _ in range(idx - len(buckets) + 4096))
-                buckets[idx].append((nb, nkeys, nrkeys, cell, npacked))
-                if idx < cursor:
-                    cursor = idx
+                    buckets.extend([] for _ in range(idx - len(buckets) + 512))
+                buckets[idx].append((nb, nkeys, cell, blank, npa, nph))
+                if idx < cursor: cursor = idx
 
 
 def main():
     in_dir = os.environ.get("MAKEFUN_INPUT_DIR", "/input")
     out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
-    names = []
-    if os.path.isdir(in_dir):
-        names = [n for n in os.listdir(in_dir) if n.endswith(".in")]
+    names = [n for n in os.listdir(in_dir) if n.endswith(".in")] if os.path.isdir(in_dir) else []
     if names:
         name = names[0]
-        with open(os.path.join(in_dir, name), "rb") as fh:
-            data = fh.read()
+        data = open(os.path.join(in_dir, name), "rb").read()
     else:
         name = None
         data = sys.stdin.buffer.read()
     nums = list(map(int, data.split()))
     engine = Solver(*load_tables())
-    answers = []
-    for i in range(0, len(nums) - 15, 16):
-        answers.append(str(engine.answer(nums[i:i + 16])))
-    out = ("\n".join(answers) + "\n").encode()
+    out = ("\n".join(str(engine.answer(nums[i:i + 16])) for i in range(0, len(nums) - 15, 16)) + "\n").encode()
     if name is not None:
         os.makedirs(out_dir, exist_ok=True)
-        with open(os.path.join(out_dir, name[:-3] + ".out"), "wb") as fh:
-            fh.write(out)
+        open(os.path.join(out_dir, name[:-3] + ".out"), "wb").write(out)
     else:
         sys.stdout.buffer.write(out)
 
